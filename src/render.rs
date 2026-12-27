@@ -8,7 +8,7 @@
 //! 由 rayon 分发给多核执行；结果与单带串行逐像素一致。
 
 use crate::math::{Aabb, Vec3};
-use crate::mesh::Mesh;
+use crate::mesh::{FaceMode, Mesh};
 use rayon::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +119,9 @@ pub struct RenderOptions {
     pub camera: Camera,
     pub material: [f32; 3],
     pub mode: ShadeMode,
+    /// 线框 / 边线的面片类型：三角面会多画出每个四角面的拆分对角线，四角面只画 4 条边框。
+    /// 实体着色始终使用三角面，不受此项影响。
+    pub faces: FaceMode,
     pub show_grid: bool,
     /// 超采样倍数（1 = 关闭；2 = 2×2 降采样，用于预览 PNG 导出）。
     pub supersample: u32,
@@ -132,6 +135,7 @@ impl RenderOptions {
             camera,
             material: MATERIALS[0].1,
             mode: ShadeMode::SolidWire,
+            faces: FaceMode::Triangles,
             show_grid: true,
             supersample: 1,
         }
@@ -463,6 +467,7 @@ fn build_band_work(
     proj: &[Option<(f32, f32, f32)>],
     bands: &[(usize, usize)],
     h: usize,
+    wire_edges: &[[u32; 2]],
 ) -> Vec<BandWork> {
     let mut work: Vec<BandWork> = (0..bands.len()).map(|_| BandWork::default()).collect();
     if h == 0 {
@@ -495,7 +500,7 @@ fn build_band_work(
             b.tris.push(ti as u32);
         }
     }
-    for (ei, e) in mesh.edges.iter().enumerate() {
+    for (ei, e) in wire_edges.iter().enumerate() {
         let (Some(a), Some(bb)) = (proj[e[0] as usize], proj[e[1] as usize]) else {
             continue;
         };
@@ -593,14 +598,14 @@ fn draw_mesh(
 fn draw_edges(
     canvas: &mut Canvas,
     proj: &[Option<(f32, f32, f32)>],
-    mesh: &Mesh,
+    wire_edges: &[[u32; 2]],
     edge_ids: &[u32],
     color: [f32; 3],
     alpha: f32,
     depth_bias: f32,
 ) {
     for &ei in edge_ids {
-        let e = &mesh.edges[ei as usize];
+        let e = &wire_edges[ei as usize];
         let (Some(a), Some(b)) = (proj[e[0] as usize], proj[e[1] as usize]) else {
             continue;
         };
@@ -649,6 +654,7 @@ fn render_band(
     view: &View,
     proj: &[Option<(f32, f32, f32)>],
     work: &BandWork,
+    wire_edges: &[[u32; 2]],
     bounds: Aabb,
     w: usize,
     full_h: usize,
@@ -676,7 +682,7 @@ fn render_band(
             draw_edges(
                 &mut canvas,
                 proj,
-                mesh,
+                wire_edges,
                 &work.edges,
                 [0.05, 0.07, 0.11],
                 0.42,
@@ -692,7 +698,7 @@ fn render_band(
                 (m[1] * 0.55 + 0.42).min(1.0),
                 (m[2] * 0.55 + 0.42).min(1.0),
             ];
-            draw_edges(&mut canvas, proj, mesh, &work.edges, line, 0.85, 1.0012);
+            draw_edges(&mut canvas, proj, wire_edges, &work.edges, line, 0.85, 1.0012);
         }
     }
 
@@ -770,12 +776,20 @@ fn render_impl(mesh: &Mesh, opts: &RenderOptions, single_band: bool) -> Vec<u8> 
         .step_by(band_rows)
         .map(|y0| (y0, (y0 + band_rows).min(h)))
         .collect();
+    // 线框边随面片类型变化（三角面多出拆分对角线）；实体着色只需要三角形，不生成线框边
+    let wire_edges: Vec<[u32; 2]> = if opts.mode == ShadeMode::Solid {
+        Vec::new()
+    } else {
+        mesh.wire_edges(opts.faces)
+    };
     // 每条带只携带与它相交的三角形 / 边线，避免逐带扫描整张网格
-    let work = build_band_work(mesh, &proj, &bands, h);
+    let work = build_band_work(mesh, &proj, &bands, h, &wire_edges);
     let parts: Vec<Vec<u8>> = bands
         .par_iter()
         .zip(work.par_iter())
-        .map(|(&(y0, y1), wk)| render_band(mesh, opts, &view, &proj, wk, bounds, w, h, y0, y1, ss))
+        .map(|(&(y0, y1), wk)| {
+            render_band(mesh, opts, &view, &proj, wk, &wire_edges, bounds, w, h, y0, y1, ss)
+        })
         .collect();
     let mut out = Vec::with_capacity(width as usize * height as usize * 4);
     for part in parts {
@@ -831,20 +845,46 @@ mod tests {
         let b = m.stats().bounds;
         let cam = Camera::default_for(b, 320.0 / 240.0);
         for mode in ShadeMode::ALL {
-            for ss in [1u32, 2u32] {
-                let mut opts = RenderOptions::new(320, 240, cam);
-                opts.supersample = ss;
-                opts.mode = mode;
-                opts.show_grid = true;
-                let single = render_impl(&m, &opts, true);
-                let banded = render(&m, &opts);
-                assert_eq!(single.len(), banded.len());
-                assert!(
-                    single == banded,
-                    "分带并行渲染应与单带逐像素一致（mode={mode:?}, ss={ss}）"
-                );
+            for faces in FaceMode::ALL {
+                for ss in [1u32, 2u32] {
+                    let mut opts = RenderOptions::new(320, 240, cam);
+                    opts.supersample = ss;
+                    opts.mode = mode;
+                    opts.faces = faces;
+                    opts.show_grid = true;
+                    let single = render_impl(&m, &opts, true);
+                    let banded = render(&m, &opts);
+                    assert_eq!(single.len(), banded.len());
+                    assert!(
+                        single == banded,
+                        "分带并行渲染应与单带逐像素一致（mode={mode:?}, faces={faces:?}, ss={ss}）"
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn face_mode_changes_wireframe_but_not_solid_shading() {
+        let m = sphere_mesh();
+        let b = m.stats().bounds;
+        let cam = Camera::default_for(b, 320.0 / 240.0);
+        let mut opts = RenderOptions::new(320, 240, cam);
+        opts.show_grid = false;
+        for mode in [ShadeMode::Wire, ShadeMode::SolidWire] {
+            opts.mode = mode;
+            opts.faces = FaceMode::Quads;
+            let quad = render(&m, &opts);
+            opts.faces = FaceMode::Triangles;
+            let tri = render(&m, &opts);
+            assert!(quad != tri, "三角面线框应比四角面多出拆分对角线（mode={mode:?}）");
+        }
+        opts.mode = ShadeMode::Solid;
+        opts.faces = FaceMode::Quads;
+        let quad = render(&m, &opts);
+        opts.faces = FaceMode::Triangles;
+        let tri = render(&m, &opts);
+        assert!(quad == tri, "实体着色只与三角形有关，不应随面片类型变化");
     }
 
     #[test]

@@ -1,7 +1,7 @@
-//! 网格导出：二进制 / 文本 STL、OBJ 与 glTF 2.0 二进制（GLB）。
+//! 网格导出：二进制 / 文本 STL、OBJ（三角面或四角面）与 glTF 2.0 二进制（GLB）。
 
 use crate::math::Vec3;
-use crate::mesh::Mesh;
+use crate::mesh::{FaceMode, Mesh};
 use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,8 +92,21 @@ pub fn stl_ascii(mesh: &Mesh) -> String {
 }
 
 pub fn obj(mesh: &Mesh) -> String {
+    obj_with_faces(mesh, FaceMode::Triangles)
+}
+
+/// 按指定面片类型导出 OBJ：三角面输出 `f a b c`，四角面输出 `f a b c d`（Surface Nets 原生四边形）。
+pub fn obj_with_faces(mesh: &Mesh, faces: FaceMode) -> String {
     let mut s = String::with_capacity(mesh.positions.len() * 60 + mesh.tris.len() * 32);
     s.push_str("# SDForge OBJ export (Z-up, model units)\n");
+    let _ = writeln!(
+        s,
+        "# faces: {}",
+        match faces {
+            FaceMode::Triangles => "triangles",
+            FaceMode::Quads => "quads",
+        }
+    );
     s.push_str("o sdforge\n");
     for p in &mesh.positions {
         let _ = writeln!(s, "v {:.6} {:.6} {:.6}", p.x, p.y, p.z);
@@ -102,11 +115,24 @@ pub fn obj(mesh: &Mesh) -> String {
         let _ = writeln!(s, "vn {:.6} {:.6} {:.6}", n.x, n.y, n.z);
     }
     s.push_str("s 1\n");
-    for t in &mesh.tris {
-        let a = t[0] + 1;
-        let b = t[1] + 1;
-        let c = t[2] + 1;
-        let _ = writeln!(s, "f {a}//{a} {b}//{b} {c}//{c}");
+    match faces {
+        FaceMode::Triangles => {
+            for t in &mesh.tris {
+                let a = t[0] + 1;
+                let b = t[1] + 1;
+                let c = t[2] + 1;
+                let _ = writeln!(s, "f {a}//{a} {b}//{b} {c}//{c}");
+            }
+        }
+        FaceMode::Quads => {
+            for q in &mesh.quads {
+                let a = q[0] + 1;
+                let b = q[1] + 1;
+                let c = q[2] + 1;
+                let d = q[3] + 1;
+                let _ = writeln!(s, "f {a}//{a} {b}//{b} {c}//{c} {d}//{d}");
+            }
+        }
     }
     s
 }
@@ -246,6 +272,15 @@ pub fn export(mesh: &Mesh, format: ExportFormat) -> Vec<u8> {
     }
 }
 
+/// 按指定面片类型导出：仅 OBJ 区分三角面 / 四角面；STL 与 glTF 2.0（GLB）规范只支持三角面，
+/// 这两种格式始终输出三角化结果（不受 `faces` 影响）。
+pub fn export_with_faces(mesh: &Mesh, format: ExportFormat, faces: FaceMode) -> Vec<u8> {
+    match format {
+        ExportFormat::Obj => obj_with_faces(mesh, faces).into_bytes(),
+        other => export(mesh, other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,6 +313,49 @@ mod tests {
         assert_eq!(o.lines().filter(|l| l.starts_with("v ")).count(), m.positions.len());
         assert_eq!(o.lines().filter(|l| l.starts_with("vn ")).count(), m.normals.len());
         assert_eq!(o.lines().filter(|l| l.starts_with("f ")).count(), m.tris.len());
+        // 默认 obj 与显式三角面模式完全一致
+        assert_eq!(obj_with_faces(&m, FaceMode::Triangles), o);
+    }
+
+    #[test]
+    fn quad_obj_export_uses_quad_faces() {
+        let m = tetra();
+        assert!(!m.quads.is_empty());
+        let o = obj_with_faces(&m, FaceMode::Quads);
+        assert!(o.contains("# faces: quads"));
+        let faces: Vec<&str> = o.lines().filter(|l| l.starts_with("f ")).collect();
+        assert_eq!(faces.len(), m.quads.len());
+        assert!(faces.iter().all(|l| l.split_whitespace().count() == 5), "每个面应有 4 个顶点");
+        let q = m.quads[0];
+        let expect = format!(
+            "f {}//{} {}//{} {}//{} {}//{}",
+            q[0] + 1,
+            q[0] + 1,
+            q[1] + 1,
+            q[1] + 1,
+            q[2] + 1,
+            q[2] + 1,
+            q[3] + 1,
+            q[3] + 1
+        );
+        assert_eq!(faces[0], expect);
+        // 顶点与法线数量不变
+        assert_eq!(o.lines().filter(|l| l.starts_with("v ")).count(), m.positions.len());
+        assert_eq!(o.lines().filter(|l| l.starts_with("vn ")).count(), m.normals.len());
+        // STL / GLB 规范只支持三角面：四角面模式下仍输出三角化结果
+        assert_eq!(
+            export_with_faces(&m, ExportFormat::StlBinary, FaceMode::Quads),
+            stl_binary(&m)
+        );
+        assert_eq!(
+            export_with_faces(&m, ExportFormat::StlAscii, FaceMode::Quads),
+            stl_ascii(&m).into_bytes()
+        );
+        assert_eq!(export_with_faces(&m, ExportFormat::Glb, FaceMode::Quads), glb(&m));
+        assert_eq!(
+            export_with_faces(&m, ExportFormat::Obj, FaceMode::Quads),
+            o.as_bytes()
+        );
     }
 
     #[test]

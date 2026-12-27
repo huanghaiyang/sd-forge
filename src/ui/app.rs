@@ -11,7 +11,7 @@ use sdforge::examples::EXAMPLES;
 use sdforge::export::{self, ExportFormat};
 use sdforge::math::Vec3;
 use sdforge::render::{self, Camera, RenderOptions, ShadeMode, MATERIALS};
-use sdforge::{BuildOutput, Diag};
+use sdforge::{BuildOutput, Diag, FaceMode};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,10 +22,14 @@ use std::time::{Duration, Instant};
 const AUTO_DEBOUNCE: Duration = Duration::from_millis(320);
 /// 交互（拖动 / 缩放）结束后，延迟多久重绘全分辨率画面。
 const FINE_DELAY: Duration = Duration::from_millis(160);
-/// 分辨率上下限与默认值。
+/// 分辨率上下限与默认值（上限与 CLI 一致：最长边 384 个体素格）。
 const RES_MIN: u32 = 24;
-const RES_MAX: u32 = 256;
+const RES_MAX: u32 = 384;
 const RES_DEFAULT: u32 = 128;
+/// 分辨率快捷档位（两行五列）：从 32 到 384，兼顾低面数快速预览与高精度细节。
+const RES_PRESETS: [u32; 10] = [32, 48, 64, 96, 128, 160, 192, 256, 320, 384];
+/// 每行档位按钮数量。
+const RES_PRESET_COLS: usize = 5;
 
 /// 新建模型的默认源码。
 const NEW_TEMPLATE: &str = "\
@@ -79,6 +83,7 @@ struct RenderSig {
     dist: u32,
     material: usize,
     mode: u8,
+    faces: u8,
     grid: bool,
 }
 
@@ -119,6 +124,8 @@ pub struct App {
     camera: Camera,
     material: usize,
     mode: ShadeMode,
+    /// 当前面片类型：三角面 / 四角面（影响线框显示、统计与 OBJ 导出；网格本身两者都保留）。
+    faces: FaceMode,
     show_grid: bool,
     texture: Option<TextureHandle>,
     render_sig: Option<RenderSig>,
@@ -190,6 +197,10 @@ impl App {
             Ok("wire") => ShadeMode::Wire,
             _ => ShadeMode::SolidWire,
         };
+        let faces = match std::env::var("SDFORGE_FACES").as_deref() {
+            Ok("quad") | Ok("quads") | Ok("四角面") => FaceMode::Quads,
+            _ => FaceMode::Triangles,
+        };
         let show_grid = std::env::var("SDFORGE_GRID").as_deref() != Ok("0");
         let show_docs = std::env::var("SDFORGE_DOCS").as_deref() == Ok("1");
         let docs_query = std::env::var("SDFORGE_DOCS_Q").unwrap_or_default();
@@ -255,6 +266,7 @@ impl App {
             },
             material,
             mode,
+            faces,
             show_grid,
             texture: None,
             render_sig: None,
@@ -497,16 +509,21 @@ impl App {
             return;
         };
         let bytes = match fmt {
-            // GLB 内嵌当前材质颜色
+            // GLB 内嵌当前材质颜色；glTF 规范只支持三角面
             ExportFormat::Glb => export::glb_with_color(
                 &built.output.mesh,
                 render::material_color(self.material),
             ),
+            // OBJ 跟随当前面片类型：三角面 f a b c / 四角面 f a b c d
+            ExportFormat::Obj => export::obj_with_faces(&built.output.mesh, self.faces).into_bytes(),
             _ => export::export(&built.output.mesh, fmt),
         };
         match std::fs::write(&path, &bytes) {
             Ok(()) => {
-                let label = fmt.label();
+                let label = match fmt {
+                    ExportFormat::Obj => format!("OBJ · {}", self.faces.label()),
+                    other => other.label().to_string(),
+                };
                 let size = fmt_bytes(bytes.len() as u64);
                 self.toast(format!("已导出 {label}（{size}）：{}", path.display()));
             }
@@ -531,6 +548,7 @@ impl App {
         let mut opts = RenderOptions::new(w, h, self.camera);
         opts.material = render::material_color(self.material);
         opts.mode = self.mode;
+        opts.faces = self.faces;
         opts.show_grid = self.show_grid;
         opts.supersample = 2;
         let mesh = built.output.mesh.clone();
@@ -815,7 +833,7 @@ impl App {
 
     fn side_resolution(&mut self, ui: &mut Ui) {
         ui.add_space(6.0);
-        section_title(ui, "2", "网格精度");
+        section_title(ui, "2", "网格与面片");
         ui.horizontal(|ui| {
             ui.label(theme::bold(format!("{}", self.resolution), 22.0, theme::primary_text()));
             ui.label(theme::text("体素格数（最长边）", 12.0, theme::text_sub()));
@@ -839,41 +857,86 @@ impl App {
             self.mark_edited();
         }
         ui.add_space(2.0);
+        // 快捷档位：两行五列，覆盖 32 ~ 384
+        let gap = 6.0;
+        let cols = RES_PRESET_COLS as f32;
+        let w = ((ui.available_width() - gap * (cols - 1.0)) / cols).floor().max(40.0);
+        for row in 0..RES_PRESETS.len() / RES_PRESET_COLS {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for col in 0..RES_PRESET_COLS {
+                    let preset = RES_PRESETS[row * RES_PRESET_COLS + col];
+                    let sel = self.resolution == preset;
+                    let (fill, fg, stroke) = if sel {
+                        (
+                            theme::primary_soft(),
+                            theme::primary_text(),
+                            Stroke::new(1.2, theme::primary()),
+                        )
+                    } else {
+                        (
+                            theme::surface(),
+                            theme::text_sub(),
+                            Stroke::new(1.0, theme::border()),
+                        )
+                    };
+                    let text = if sel {
+                        theme::bold(format!("{preset}"), 12.0, fg)
+                    } else {
+                        theme::text(format!("{preset}"), 12.0, fg)
+                    };
+                    let btn = egui::Button::new(text)
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(8);
+                    if ui.add_sized([w, 27.0], btn).clicked() && !sel {
+                        self.resolution = preset;
+                        self.mark_edited();
+                    }
+                }
+            });
+        }
+        // 精确输入：任意格数（24 ~ 384），拖动或用键盘输入
         ui.horizontal(|ui| {
-            let gap = 6.0;
-            let w = ((ui.available_width() - gap * 3.0) / 4.0).floor().max(40.0);
-            ui.spacing_mut().item_spacing.x = gap;
-            for preset in [64u32, 128, 192, 256] {
-                let sel = self.resolution == preset;
-                let (fill, fg, stroke) = if sel {
-                    (
-                        theme::primary_soft(),
-                        theme::primary_text(),
-                        Stroke::new(1.2, theme::primary()),
+            hint(ui, "精确格数（可拖动或键入）");
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                let resp = ui
+                    .add(
+                        egui::DragValue::new(&mut self.resolution)
+                            .range(RES_MIN..=RES_MAX)
+                            .speed(1.0)
+                            .update_while_editing(false)
+                            .suffix(" 格"),
                     )
-                } else {
-                    (
-                        theme::surface(),
-                        theme::text_sub(),
-                        Stroke::new(1.0, theme::border()),
-                    )
-                };
-                let text = if sel {
-                    theme::bold(format!("{preset}"), 12.0, fg)
-                } else {
-                    theme::text(format!("{preset}"), 12.0, fg)
-                };
-                let btn = egui::Button::new(text)
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(8);
-                if ui.add_sized([w, 27.0], btn).clicked() && !sel {
-                    self.resolution = preset;
+                    .on_hover_text("拖动增减，或点击后直接输入 24 ~ 384 之间的任意整数");
+                if resp.changed() {
                     self.mark_edited();
                 }
-            }
+            });
         });
         hint(ui, "分辨率越高，曲面越平滑、细节越多，生成也越慢。");
+
+        ui.add_space(5.0);
+        // 面片类型：三角面 / 四角面（网格同时保留两种索引，切换只影响显示、统计与 OBJ 导出）
+        ui.label(theme::text("面片类型", 12.0, theme::text_sub()));
+        ui.add_space(1.0);
+        pill_group(
+            ui,
+            &mut self.faces,
+            &[(FaceMode::Triangles, "三角面"), (FaceMode::Quads, "四角面")],
+        );
+        ui.add_space(1.0);
+        hint(
+            ui,
+            match self.faces {
+                FaceMode::Triangles => {
+                    "线框显示三角化对角线；OBJ 按三角面导出（STL / GLB 固定为三角面）。"
+                }
+                FaceMode::Quads => {
+                    "线框只画四角面的 4 条边框；OBJ 按四边形导出，STL / GLB 仍自动三角化。"
+                }
+            },
+        );
     }
 
     fn side_appearance(&mut self, ui: &mut Ui) {
@@ -960,7 +1023,7 @@ impl App {
                 .corner_radius(9);
             if ui
                 .add_enabled(has, stl.min_size(egui::vec2(bw3, 32.0)))
-                .on_hover_text("二进制 STL：3D 打印、切片软件通用（Z 轴向上）")
+                .on_hover_text("二进制 STL：3D 打印、切片软件通用（Z 轴向上，始终三角面）")
                 .clicked()
             {
                 self.export_model(ExportFormat::StlBinary);
@@ -969,9 +1032,17 @@ impl App {
                 .fill(theme::surface())
                 .stroke(Stroke::new(1.0, theme::border()))
                 .corner_radius(9);
+            let obj_tip = match self.faces {
+                FaceMode::Triangles => {
+                    "带顶点法线的 OBJ 网格，三角面（f a b c），可导入 Blender 等软件（Z 轴向上）"
+                }
+                FaceMode::Quads => {
+                    "带顶点法线的 OBJ 网格，四角面（f a b c d），可导入 Blender 等软件（Z 轴向上）"
+                }
+            };
             if ui
                 .add_enabled(has, obj.min_size(egui::vec2(bw3, 32.0)))
-                .on_hover_text("带顶点法线的 OBJ 网格，可导入 Blender 等软件（Z 轴向上）")
+                .on_hover_text(obj_tip)
                 .clicked()
             {
                 self.export_model(ExportFormat::Obj);
@@ -983,7 +1054,7 @@ impl App {
             if ui
                 .add_enabled(has, glb.min_size(egui::vec2(bw3, 32.0)))
                 .on_hover_text(
-                    "glTF 2.0 二进制（.glb）：内嵌法线与当前材质颜色，Y 轴向上，可直接拖入 Blender、3D 查看器或网页 three.js",
+                    "glTF 2.0 二进制（.glb）：内嵌法线与当前材质颜色，Y 轴向上，始终三角面，可直接拖入 Blender、3D 查看器或网页 three.js",
                 )
                 .clicked()
             {
@@ -1021,7 +1092,8 @@ impl App {
             .show(ui, |ui| {
                 stat_row(ui, "顶点", &fmt_thousands(st.vertices as u64));
                 stat_row(ui, "三角面", &fmt_thousands(st.triangles as u64));
-                stat_row(ui, "边线", &fmt_thousands(st.edges as u64));
+                stat_row(ui, "四角面", &fmt_thousands(st.quads as u64));
+                stat_row(ui, "边线（四角面边框）", &fmt_thousands(st.edges as u64));
                 stat_row(ui, "表面积", &format!("{:.2}", st.area));
                 stat_row(ui, "体积", &format!("{:.2}", st.volume));
                 stat_row(
@@ -1235,9 +1307,10 @@ impl App {
                     if let Some(b) = &self.built {
                         ui.label(theme::text(
                             format!(
-                                "· {} 顶点 · {} 三角面",
+                                "· {} 顶点 · {} {}",
                                 fmt_thousands(b.output.stats.vertices as u64),
-                                fmt_thousands(b.output.stats.triangles as u64)
+                                fmt_thousands(b.output.mesh.face_count(self.faces) as u64),
+                                self.faces.label()
                             ),
                             12.0,
                             theme::text_muted(),
@@ -1353,12 +1426,14 @@ impl App {
                         dist: self.camera.distance.to_bits(),
                         material: self.material,
                         mode: self.mode as u8,
+                        faces: self.faces as u8,
                         grid: self.show_grid,
                     };
                     if self.render_sig.as_ref() != Some(&sig) || self.texture.is_none() {
                         let mut opts = RenderOptions::new(w, h, self.camera);
                         opts.material = render::material_color(self.material);
                         opts.mode = self.mode;
+                        opts.faces = self.faces;
                         opts.show_grid = self.show_grid;
                         opts.supersample = 1;
                         let t_render = Instant::now();
@@ -1392,9 +1467,10 @@ impl App {
                     let left_label = format!("{} · {}", MATERIALS[self.material].0, self.mode.label());
                     paint_chip(ui, rect, Align2::LEFT_TOP, egui::vec2(14.0, 12.0), &left_label, 12.0);
                     let right_label = format!(
-                        "分辨率 {} · {} 三角面 · {} 顶点",
+                        "分辨率 {} · {} {} · {} 顶点",
                         built.output.resolution,
-                        fmt_thousands(built.output.stats.triangles as u64),
+                        fmt_thousands(built.output.mesh.face_count(self.faces) as u64),
+                        self.faces.label(),
                         fmt_thousands(built.output.stats.vertices as u64)
                     );
                     paint_chip(

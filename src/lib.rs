@@ -1,7 +1,8 @@
 //! SDForge —— 基于几何语言 geoFunc（SDF 距离场 + 集合运算）与 Rust 的 3D 模型生成引擎。
 //!
 //! 流水线：源码 → 词法 / 语法分析 → 求值得到 SDF 树 → 编译为线性字节码 →
-//! 在自适应网格上采样 → Surface Nets 提取封闭网格 → 导出 STL / OBJ / 预览图。
+//! 在自适应网格上采样 → Surface Nets 提取封闭网格（同时保留四角面与三角化结果）→
+//! 导出 STL / OBJ / GLB / 预览图。
 //!
 //! 对外主要入口：[`check`]、[`build`]、[`build_mesh`]，以及 [`Diag`] 诊断渲染。
 
@@ -25,6 +26,7 @@ use std::time::Instant;
 
 pub use bytecode::CompiledSdf as Compiled;
 pub use eval::EvalError;
+pub use mesh::FaceMode;
 
 /// 带源码位置的诊断信息。
 #[derive(Clone, Debug)]
@@ -191,6 +193,10 @@ mod tests {
     fn build_pipeline_works() {
         let out = build("sphere(1)", 32).unwrap();
         assert!(out.stats.triangles > 100);
+        assert!(out.stats.quads > 50);
+        assert_eq!(out.stats.quads * 2, out.stats.triangles);
+        assert_eq!(out.mesh.face_count(FaceMode::Quads), out.stats.quads);
+        assert_eq!(out.mesh.face_count(FaceMode::Triangles), out.stats.triangles);
         assert!(out.stats.volume > 3.5);
         assert!(out.timings.total_ms >= 0.0);
     }

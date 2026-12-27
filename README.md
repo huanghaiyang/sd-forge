@@ -4,16 +4,17 @@
 
 ![SDForge 主界面](docs/screenshots/main.png)
 
-SDForge 采用类 libfive 的 **SDF（带符号距离场）函数式建模** 路线：每个图元是一个距离函数，集合运算就是 `min / max`，平滑并集 / 差集 / 交集用多项式平滑过渡。源码经求值生成 SDF 树 → 编译为线性字节码 → 并行采样 → Surface Nets 提取封闭网格 → 导出 STL / OBJ / GLB / 预览图。**全程纯 CPU**（Rust + rayon），不依赖显卡驱动或 OpenGL 计算；采样、网格提取与软件渲染均已多线程并行。
+SDForge 采用类 libfive 的 **SDF（带符号距离场）函数式建模** 路线：每个图元是一个距离函数，集合运算就是 `min / max`，平滑并集 / 差集 / 交集用多项式平滑过渡。源码经求值生成 SDF 树 → 编译为线性字节码 → 并行采样 → Surface Nets 提取封闭网格（同时保留原生四角面与三角化结果）→ 导出 STL / OBJ / GLB / 预览图。**全程纯 CPU**（Rust + rayon），不依赖显卡驱动或 OpenGL 计算；采样、网格提取与软件渲染均已多线程并行。
 
 ---
 
 ## 功能特性
 
 - **geoFunc 语言**：`let` / `def` 变量与函数、`|` `^` `&` `+` `-` 集合运算符、`smoothUnion` 等多项式平滑、`extrude` / `revolve` 二维转三维、`array` / `grid` / `ring` 阵列、`twist` / `noise` / `shell` / `offset` 修形，共 **67 条内置条目**（含方法链写法）。
-- **桌面 GUI（egui）**：语法高亮代码编辑器、后台线程生成（编辑后防抖自动重建，不卡界面）、纯 CPU 实时 3D 视口（左键旋转 / 右键或 Shift 平移 / 滚轮缩放 / 双击复位）、9 个内置示例、材质与着色模式切换、构建统计、语言速查窗口、中文错误诊断卡片。
-- **命令行 `sdforge-cli`**：`build`（导出 STL / OBJ / GLB 并可渲染 PNG 预览）、`check`、`info`、`list`、`examples`。
-- **导出**：二进制 STL（3D 打印 / 切片通用，Z-up）、OBJ（带法线，Z-up）、glTF 2.0 二进制 GLB（内嵌法线与当前材质颜色，已转换为 Y-up，可直接拖入 Blender / 3D 查看器 / three.js）、2× 超采样 PNG 预览图。
+- **桌面 GUI（egui）**：语法高亮代码编辑器、后台线程生成（编辑后防抖自动重建，不卡界面）、纯 CPU 实时 3D 视口（左键旋转 / 右键或 Shift 平移 / 滚轮缩放 / 双击复位）、9 个内置示例、材质与着色模式切换、**三角面 / 四角面切换**、**10 档分辨率预设（32 ~ 384）+ 24 ~ 384 任意格数精确输入**、构建统计、语言速查窗口、中文错误诊断卡片。
+- **命令行 `sdforge-cli`**：`build`（导出 STL / OBJ / GLB 并可渲染 PNG 预览，`--faces tri|quad` 切换面片类型）、`check`、`info`、`list`、`examples`。
+- **三角面 / 四角面切换**：Surface Nets 原生四边形与三角化结果同时保留，切换即时生效——「实体+边线 / 线框」在四角面模式下只画每个四边形的 4 条边框（不画对角线），三角面模式则显示拆分对角线；OBJ 按当前面片类型导出（`f a b c` 或 `f a b c d`）；STL 与 GLB 规范只支持三角面，始终输出三角化结果。
+- **导出**：二进制 STL（3D 打印 / 切片通用，Z-up，三角面）、OBJ（带法线，Z-up，可选三角面或四角面）、glTF 2.0 二进制 GLB（内嵌法线与当前材质颜色，已转换为 Y-up，可直接拖入 Blender / 3D 查看器 / three.js，三角面）、2× 超采样 PNG 预览图。
 - **中文诊断**：错误信息带行号、列号、源码行与 `^^^` 指示，并对拼写错误的函数名 / 方法名 / 变量名给出修改建议（如 `spher` → 你是不是想写 `sphere`）。
 - **零 GPU 计算依赖**：网格化（rayon 并行采样）与软件光栅渲染（透视相机、z-buffer、Blinn-Phong 三点布光、地面网格、线框、坐标轴方向标）全部为纯 Rust CPU 实现。
 - **多线程 CPU 渲染**：整幅画面按水平行带切分，每带预先分桶只携带与它相交的三角形 / 边线，由 rayon 并行光栅化并直接降采样为 RGBA，结果与单线程逐像素一致；高光指数用平方求幂替代 `powf`。
@@ -22,9 +23,11 @@ SDForge 采用类 libfive 的 **SDF（带符号距离场）函数式建模** 路
 | --- | --- | --- |
 | ![示例](docs/screenshots/dice.png) | ![语言速查](docs/screenshots/docs.png) | ![错误诊断](docs/screenshots/error.png) |
 
-控制面板底部「构建信息」（此处为滚动后的截图）：新增 **视口渲染** 行，显示最近一次视口渲染耗时与并行线程数；导出区为 STL / OBJ / GLB 三按钮等宽排列。
+控制面板底部「构建信息」（此处为滚动后的截图）：「网格与面片」区有 10 档分辨率预设、精确格数输入与三角面 / 四角面切换；导出区为 STL / OBJ / GLB 三按钮等宽排列；构建信息同时列出 **三角面** 与 **四角面** 两种面数。
 
 ![构建信息](docs/screenshots/stats.png)
+
+![四角面线框（vase，线框模式）](docs/screenshots/quad.png)
 
 ![九个内置示例](docs/screenshots/examples.png)
 
@@ -49,6 +52,9 @@ target\release\sdforge-cli.exe build examples\05_rocket.geo -o rocket.stl --res 
 # 按输出扩展名还可导出 OBJ 或 glTF 2.0 二进制（.glb，内嵌 --material 选定的材质色）
 target\release\sdforge-cli.exe build examples\01_hello.geo -o hello.glb --res 160 --material 0
 
+# OBJ 按四角面导出（f a b c d，Surface Nets 原生四边形）；线框预览同样不画对角线
+target\release\sdforge-cli.exe build examples\04_vase.geo -o vase_quads.obj --res 160 --faces quad
+
 # 只做语法 / 类型检查，不网格化（很快）
 target\release\sdforge-cli.exe check examples\02_dice.geo
 
@@ -62,7 +68,7 @@ target\release\sdforge-cli.exe list
 target\release\sdforge-cli.exe examples my-examples
 ```
 
-`build` 常用选项：`-o/--out <文件>`（输出扩展名决定格式：`.stl` 二进制 / `.obj` / `.glb`）、`--res <8..384>`（网格分辨率，默认 128）、`--ascii`（文本 STL）、`--preview <png>`、`--width/--height`、`--material <0..4>`（0 陶土橙 / 1 钴蓝 / 2 青瓷 / 3 紫晶 / 4 银灰，同时写入 GLB 材质）、`--mode solid|wire|both`、`--pitch/--yaw`（相机俯仰 / 方位角，度）、`--no-grid`。以 `-` 开头的负数参数请写成 `--yaw=-56`。带 `--preview` 时会分别打印预览渲染耗时与 PNG 编码保存耗时。
+`build` 常用选项：`-o/--out <文件>`（输出扩展名决定格式：`.stl` 二进制 / `.obj` / `.glb`）、`--res <8..384>`（网格分辨率，默认 128）、`--faces tri|quad`（面片类型，默认 `tri`：`quad` 时 OBJ 输出四角面 `f a b c d`，线框预览不画对角线；STL / GLB 始终三角化并打印提示）、`--ascii`（文本 STL）、`--preview <png>`、`--width/--height`、`--material <0..4>`（0 陶土橙 / 1 钴蓝 / 2 青瓷 / 3 紫晶 / 4 银灰，同时写入 GLB 材质）、`--mode solid|wire|both`、`--pitch/--yaw`（相机俯仰 / 方位角，度）、`--no-grid`。以 `-` 开头的负数参数请写成 `--yaw=-56`。带 `--preview` 时会分别打印预览渲染耗时与 PNG 编码保存耗时。
 
 ### 从源码构建
 
@@ -83,11 +89,11 @@ cargo build --release   # 产物：target\release\sdforge.exe 与 sdforge-cli.ex
 
 1. **控制面板（左）**
    - **示例模型**：3×3 示例切换；点击后立即载入并重新生成，再点一次可恢复示例原始代码。
-   - **网格精度**：分辨率滑条（24 ~ 256，最长边体素格数）与 64 / 128 / 192 / 256 快捷档位；修改后自动重新生成。
+   - **网格与面片**：分辨率滑条（24 ~ 384，最长边体素格数）、10 档快捷预设（32 / 48 / 64 / 96 / 128 / 160 / 192 / 256 / 320 / 384，两行五列）、「精确格数」输入框（可拖动或用键盘键入任意 24 ~ 384 的整数）；**面片类型** 三角面 / 四角面分段切换（只影响线框、统计与 OBJ 导出，不重新网格化，切换即时生效）；修改分辨率后自动重新生成。
    - **外观与着色**：5 种材质色块（陶土橙 / 钴蓝 / 青瓷 / 紫晶 / 银灰）、着色模式（实体 / 实体+边线 / 线框）、地面参考网格开关。
    - **视图**：等轴测（复位并居中）、前视、顶视、右视。
-   - **导出**：导出 STL、导出 OBJ、导出 GLB、导出预览图 PNG（后台线程 2× 超采样渲染；GLB 内嵌当前材质颜色）。
-   - **构建信息**：顶点 / 三角面 / 边线数、表面积、体积、包围盒、分辨率、字节码指令数、求值 / 采样 / 提取耗时、视口渲染耗时（含并行线程数）。
+   - **导出**：导出 STL（三角面）、导出 OBJ（跟随当前面片类型：三角面 `f a b c` / 四角面 `f a b c d`）、导出 GLB（Y-up、内嵌当前材质颜色、三角面）、导出预览图 PNG（后台线程 2× 超采样渲染，线框同样跟随面片类型）。
+   - **构建信息**：顶点 / 三角面 / 四角面 / 边线（四角面边框）数、表面积、体积、包围盒、分辨率、字节码指令数、求值 / 采样 / 提取耗时、视口渲染耗时（含并行线程数）。
 2. **代码编辑器（中）**：语法高亮、行号、实时行 / 列显示；文件名旁的 `●` 表示有未保存修改；面板右边缘可拖动调宽。
    - 左侧「自动生成」勾选时，停止输入约 0.3 秒后后台自动重建；取消勾选后可手动按 **F5 / Ctrl+Enter** 或点「生成 F5」。
    - 「生成」采用后台线程 + 任务序号，只应用最新一次请求的结果，过期结果自动丢弃。
@@ -158,10 +164,10 @@ smoothUnion(body, plate.move(0, 0, -0.94), 0.22)
  bytecode::compile          计算保守包围盒 → 编译为线性字节码（值栈 vals[512] + 点栈 pts[128]）
    │                         域变换 Enter*/Exit(ds) 成对配平；缩放用 Exit(ds) 乘补偿系数；零分配逐点求值
    ▼
- mesh::polygonize           PAD=3 的自适应网格上 rayon 并行采样 → 按 Z 层并行 Surface Nets 提取四边形（存入 edges 供线框）
+ mesh::polygonize           PAD=3 的自适应网格上 rayon 并行采样 → 按 Z 层并行 Surface Nets 提取四边形（同时存 quads 与三角化 tris，edges 为四角面边框）
    │                         法线取 SDF 梯度的四点四面体差分（并行）；signed volume < 0 时自动翻转绕序
    ▼
- export / render            二进制·文本 STL、OBJ、GLB；多线程软渲染 RGBA（行带并行 + 图元分桶，GUI 视口与 PNG 导出共用）
+ export / render            二进制·文本 STL、OBJ（三角面 / 四角面）、GLB；多线程软渲染 RGBA（行带并行 + 图元分桶，线框随 FaceMode 切换，GUI 视口与 PNG 导出共用）
 ```
 
 | 模块 | 职责 |
@@ -170,9 +176,9 @@ smoothUnion(body, plate.move(0, 0, -0.94), 0.22)
 | `src/eval.rs` | 求值器、67 条内置函数 / 方法定义（`BUILTIN_DOCS` 与 `is_builtin` 共用同一份数据）、诊断与拼写建议 |
 | `src/sdf.rs` | `Sdf` / `Sdf2` 树与保守包围盒计算 |
 | `src/bytecode.rs` | 字节码编译与逐点求值（含 `smin`、多边形距离、`value_noise`、法线梯度） |
-| `src/mesh.rs` | Surface Nets 网格化（采样、顶点放置与三方向四边形生成均按层并行，顺序确定）、网格统计（顶点 / 三角面 / 边线 / 面积 / 体积 / 包围盒） |
-| `src/export.rs` | STL（二进制 / 文本）、OBJ 与 glTF 2.0 二进制 GLB 导出 |
-| `src/render.rs` | 多线程软件光栅渲染器：行带并行（每带独立画布与图元分桶）、透视相机、背面剔除、z-buffer、透视校正插值、Blinn-Phong 三点布光、地面网格、线框、方向标、超采样 |
+| `src/mesh.rs` | Surface Nets 网格化（采样、顶点放置与三方向四边形生成均按层并行，顺序确定）；同时保留原生四角面 `quads` 与三角化 `tris`（`quads[i]` 沿对角线拆成 `tris[2i]`、`tris[2i+1]`），`FaceMode` 与 `wire_edges` / `face_count`；网格统计（顶点 / 三角面 / 四角面 / 边线 / 面积 / 体积 / 包围盒） |
+| `src/export.rs` | STL（二进制 / 文本，三角面）、OBJ（三角面 / 四角面）、glTF 2.0 二进制 GLB 导出；`export_with_faces` |
+| `src/render.rs` | 多线程软件光栅渲染器：行带并行（每带独立画布与图元分桶）、透视相机、背面剔除、z-buffer、透视校正插值、Blinn-Phong 三点布光、地面网格、线框（三角面 / 四角面）、方向标、超采样 |
 | `src/lib.rs` | 对外入口 `check` / `build` / `build_mesh`、`Diag::render`、`Timings` |
 | `src/examples.rs` | 9 个内置示例元数据（`include_str!` 嵌入源码） |
 | `src/main.rs` `src/ui/*` | egui 桌面端：主题 / 语法高亮 / 主界面（控制面板、编辑器、视口、速查窗口、导出、截图自检） |
@@ -183,8 +189,8 @@ smoothUnion(body, plate.move(0, 0, -0.94), 0.22)
 
 - 求值一次得到字节码，采样与网格提取都在字节码上逐点执行，无堆分配；采样按 Z 层并行，Surface Nets 的顶点放置与三方向四边形生成也按层由 rayon 并行（顶点 / 面片顺序与串行版本一致，可逐位复现）。
 - 软件渲染按水平行带并行：每带拥有独立的小画布（行区间 `[y0, y1)`，带高约为总高 ÷ (4 × 线程数)，取超采样倍数的整数倍），并预先按屏幕行范围把三角形与边线分桶到各带；带内依次完成背景 → 网格 → 实体 → 边线 → 方向标并直接降采样为 RGBA。单元测试 `banded_render_matches_single_band_pixel_for_pixel` 保证与单带整幅渲染逐像素一致。
-- 分辨率 `N` 指最长边的体素格数，采样点数约 `O(N³)`；分辨率上限：库 8..1024（并限制采样点 ≤ 3.6 亿），GUI 24..256，CLI 8..384。
-- GUI 视口渲染按 `RenderSig`（网格版本 + 相机 + 材质 + 模式 + 网格开关 + 画面尺寸）缓存；拖动时半分辨率草稿，停手后全分辨率补帧；PNG 导出在后台线程以 2× 超采样渲染。
+- 分辨率 `N` 指最长边的体素格数，采样点数约 `O(N³)`；分辨率上限：库 8..1024（并限制采样点 ≤ 3.6 亿），GUI 24..384（十档预设 + 精确输入），CLI 8..384。
+- GUI 视口渲染按 `RenderSig`（网格版本 + 相机 + 材质 + 面片类型 + 模式 + 网格开关 + 画面尺寸）缓存；切换三角面 / 四角面不重新网格化，只重绘视口（Solid 模式不生成线框边，直接复用缓存）；拖动时半分辨率草稿，停手后全分辨率补帧；PNG 导出在后台线程以 2× 超采样渲染。
 - 参考实测（16 线程 CPU）：`09_twist_tower.geo` 分辨率 192（265,300 三角面）网格总计约 185–260 ms（采样约 65–105 ms、提取约 50–140 ms）；1280×900 预览（2× 超采样，2560×1800 画布，实体 + 边线）渲染约 96–101 ms，PNG 编码保存约 20–25 ms；同一命令（`build … --res 192 --preview`）总耗时优化前为 845–1048 ms，优化后为 338–440 ms。`01_hello.geo` 分辨率 128 带预览总耗时约 210 ms（网格 118 ms、渲染 57 ms、编码 20 ms）。
 - GLB 导出已用 Blender 5.2 LTS 无头导入校验（`01_hello.geo`、`04_vase.geo`）：对象名、顶点数、三角面数、包围盒（经 Y-up → Z-up 还原后与建模坐标一致）及材质底色均与导出数据相符。
 
@@ -223,8 +229,8 @@ python scripts\gen_icon.py                   # 先构建 sdforge-cli，再重新
 | --- | --- |
 | `SDFORGE_SHOT=<png 路径>` | 等待首个模型渲染完成后截取整窗 PNG 并退出（界面回归自检） |
 | `SDFORGE_EXAMPLE=<id>` | 启动时载入指定示例（`hello` `dice` `gear` `vase` `rocket` `mug` `coral` `bracket` `tower`） |
-| `SDFORGE_RES=<24..256>` | 初始网格分辨率 |
-| `SDFORGE_MATERIAL=<0..4>` / `SDFORGE_MODE=solid\|wire` / `SDFORGE_GRID=0` | 初始材质 / 着色模式 / 关闭地面网格 |
+| `SDFORGE_RES=<24..384>` | 初始网格分辨率 |
+| `SDFORGE_MATERIAL=<0..4>` / `SDFORGE_MODE=solid\|wire` / `SDFORGE_FACES=tri\|quad` / `SDFORGE_GRID=0` | 初始材质 / 着色模式 / 面片类型 / 关闭地面网格 |
 | `SDFORGE_DOCS=1`（可选 `SDFORGE_DOCS_Q=<关键词>`） | 启动时打开语言速查窗口 |
 | `SDFORGE_SIDE_SCROLL=<像素偏移>` | 仅与 `SDFORGE_SHOT` 同用：把左侧控制面板滚到指定偏移（如 `600` 可截到「构建信息」） |
 
@@ -238,4 +244,5 @@ python scripts\gen_icon.py                   # 先构建 sdforge-cli，再重新
 - `ellipsoid` 使用近似距离场；`noise` 扰动后不再满足严格 Lipschitz 条件，极端参数下低分辨率可能出现表面破损，可提高分辨率或减小振幅。
 - 二维轮廓只支持 `extrude` / `revolve` 两种升维方式；`poly` 要求顶点按顺序给出且面积非 0。
 - 导出 STL / GLB 不做外部水密性修复，只保证 SDF 网格化本身的封闭性（Surface Nets 在实体闭合时输出封闭网格）。
+- 面片类型：四角面是 Surface Nets 的原生拓扑，仅用于四角面线框显示与 OBJ 导出；STL 与 glTF 2.0 规范只支持三角面，导出时自动三角化。四角面网格在少数鞍点体素面（棋盘型歧义面）处会出现 4 个四边形共边，三角化后不影响封闭性（三角形水密性由现有测试保证）。
 - 界面为简体中文；Windows 下通过 `build.rs` + winresource 嵌入图标（需要 Windows SDK 的 `rc.exe`，当前环境已验证可用）。

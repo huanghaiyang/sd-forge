@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand};
 use sdforge::eval::BUILTIN_DOCS;
 use sdforge::examples::EXAMPLES;
 use sdforge::export::{self, ExportFormat};
+use sdforge::mesh::FaceMode;
 use sdforge::render::{Camera, MATERIALS, RenderOptions, ShadeMode, material_color};
 use sdforge::{BuildOutput, build, check};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,9 @@ enum Cmd {
         /// 输出文本格式 STL（默认二进制 STL）
         #[arg(long)]
         ascii: bool,
+        /// 面片类型：tri（三角面）/ quad（四角面：OBJ 按四边形面导出，线框预览不画对角线；STL / GLB 始终三角化）
+        #[arg(long, default_value = "tri", value_parser = parse_faces)]
+        faces: FaceMode,
         /// 同时渲染一张预览 PNG
         #[arg(long)]
         preview: Option<PathBuf>,
@@ -96,6 +100,17 @@ fn read_source(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("无法读取文件 {}：{e}", path.display()))
 }
 
+/// 解析 `--faces`：tri / triangle / 三角面 或 quad / 四角面。
+fn parse_faces(s: &str) -> Result<FaceMode, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "tri" | "triangle" | "triangles" | "三角" | "三角面" => Ok(FaceMode::Triangles),
+        "quad" | "quads" | "四角" | "四角面" => Ok(FaceMode::Quads),
+        other => Err(format!(
+            "未知的 --faces 取值 `{other}`：可选 tri（三角面）或 quad（四角面）"
+        )),
+    }
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
         Cmd::Build {
@@ -103,6 +118,7 @@ fn run(cli: Cli) -> Result<(), String> {
             out,
             res,
             ascii,
+            faces,
             preview,
             width,
             height,
@@ -125,6 +141,8 @@ fn run(cli: Cli) -> Result<(), String> {
             let bytes = match format {
                 // GLB 内嵌材质颜色：与 --material 选定的材质保持一致
                 ExportFormat::Glb => export::glb_with_color(&output.mesh, material_color(material)),
+                // OBJ 跟随 --faces（三角面 / 四角面）；STL 与 GLB 规范只支持三角面
+                ExportFormat::Obj => export::obj_with_faces(&output.mesh, faces).into_bytes(),
                 _ => export::export(&output.mesh, format),
             };
             if let Some(parent) = out.parent() {
@@ -138,16 +156,35 @@ fn run(cli: Cli) -> Result<(), String> {
 
             println!("已生成模型：{src_path}");
             print_stats(&output);
+            let face_note = match (format, faces) {
+                (ExportFormat::Obj, FaceMode::Quads) => "，四角面",
+                (ExportFormat::Obj, FaceMode::Triangles) => "，三角面",
+                _ => "",
+            };
             println!(
-                "  模型输出 {}（{}，{}）",
+                "  模型输出 {}（{}，{}{}）",
                 out.display(),
                 format.label(),
-                human_bytes(bytes.len() as u64)
+                human_bytes(bytes.len() as u64),
+                face_note
             );
+            if faces == FaceMode::Quads {
+                match format {
+                    ExportFormat::Obj => {}
+                    ExportFormat::Glb => println!(
+                        "  提示     glTF 2.0 只支持三角面，已按三角化结果导出（顶点与四角面网格完全一致）"
+                    ),
+                    _ => println!(
+                        "  提示     STL 只支持三角面，已按三角化结果导出（顶点与四角面网格完全一致）"
+                    ),
+                }
+            }
 
             if let Some(png) = preview {
                 let t_render = Instant::now();
-                let rgba = render_preview(&output, width, height, material, &mode, yaw, pitch, no_grid);
+                let rgba = render_preview(
+                    &output, width, height, material, &mode, faces, yaw, pitch, no_grid,
+                );
                 let render_ms = t_render.elapsed().as_secs_f32() * 1000.0;
                 if let Some(parent) = png.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -220,6 +257,7 @@ fn render_preview(
     height: u32,
     material: usize,
     mode: &str,
+    faces: FaceMode,
     yaw: f32,
     pitch: f32,
     no_grid: bool,
@@ -236,6 +274,7 @@ fn render_preview(
     let mut opts = RenderOptions::new(width, height, cam);
     opts.material = material_color(material);
     opts.mode = shade;
+    opts.faces = faces;
     opts.show_grid = !no_grid;
     opts.supersample = 2;
     sdforge::render::render(&output.mesh, &opts)
@@ -248,6 +287,11 @@ fn print_stats(output: &BuildOutput) {
     println!("  分辨率   {}（最长边 {} 个采样格）", output.resolution, output.resolution);
     println!("  顶点     {}", fmt_int(s.vertices));
     println!("  三角形   {}", fmt_int(s.triangles));
+    println!("  四角面   {}", fmt_int(s.quads));
+    println!(
+        "  边线     {}（四角面边框，不含三角化对角线）",
+        fmt_int(s.edges)
+    );
     println!(
         "  包围盒   [{:.3}, {:.3}, {:.3}] .. [{:.3}, {:.3}, {:.3}]（尺寸 {:.3} × {:.3} × {:.3}）",
         b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z, b.size().x, b.size().y, b.size().z

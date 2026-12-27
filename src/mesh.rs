@@ -1,17 +1,40 @@
 //! 等值面提取：把编译好的 SDF 在自适应网格上采样，用 Surface Nets 生成封闭的四边形网格，
-//! 再三角化为可导出的三角网格，并从距离场梯度得到平滑法线。
+//! 同时保留原生四角面与三角化结果（每个四角面沿对角线拆成两个三角面），并从距离场梯度得到平滑法线。
 
 use crate::bytecode::CompiledSdf;
 use crate::math::{Aabb, Vec3};
 use rayon::prelude::*;
 use std::time::Instant;
 
+/// 面片类型：三角面（每个四角面沿对角线拆成两个三角面）或四角面（Surface Nets 原生四边形）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FaceMode {
+    #[default]
+    Triangles,
+    Quads,
+}
+
+impl FaceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            FaceMode::Triangles => "三角面",
+            FaceMode::Quads => "四角面",
+        }
+    }
+
+    pub const ALL: [FaceMode; 2] = [FaceMode::Triangles, FaceMode::Quads];
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Mesh {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
+    /// 三角面：把每个四角面沿对角线 (0 → 2) 拆成两个三角面（`tris[2i]`、`tris[2i+1]` 对应 `quads[i]`），
+    /// 供实体着色、STL 与 GLB 导出使用。
     pub tris: Vec<[u32; 3]>,
-    /// Surface Nets 的四边形边（不含三角化对角线），用于线框显示。
+    /// Surface Nets 原生四角面（四点按环绕顺序排列），供四角面线框与 OBJ 四边形导出使用。
+    pub quads: Vec<[u32; 4]>,
+    /// 四角面的 4 条边框（不含三角化对角线），用于线框显示。
     pub edges: Vec<[u32; 2]>,
 }
 
@@ -19,6 +42,7 @@ pub struct Mesh {
 pub struct MeshStats {
     pub vertices: usize,
     pub triangles: usize,
+    pub quads: usize,
     pub edges: usize,
     pub area: f32,
     pub volume: f32,
@@ -41,10 +65,32 @@ impl Mesh {
         MeshStats {
             vertices: self.positions.len(),
             triangles: self.tris.len(),
+            quads: self.quads.len(),
             edges: self.edges.len(),
             area: area as f32,
             volume: (volume / 6.0) as f32,
             bounds,
+        }
+    }
+
+    /// 给定面片类型下的面数（三角面数或四角面数）。
+    pub fn face_count(&self, faces: FaceMode) -> usize {
+        match faces {
+            FaceMode::Triangles => self.tris.len(),
+            FaceMode::Quads => self.quads.len(),
+        }
+    }
+
+    /// 给定面片类型下的线框边：四角面仅 4 条边框；三角面额外包含每个四角面的拆分对角线。
+    pub fn wire_edges(&self, faces: FaceMode) -> Vec<[u32; 2]> {
+        match faces {
+            FaceMode::Quads => self.edges.clone(),
+            FaceMode::Triangles => {
+                let mut e = Vec::with_capacity(self.edges.len() + self.quads.len());
+                e.extend_from_slice(&self.edges);
+                e.extend(self.quads.iter().map(|q| [q[0], q[2]]));
+                e
+            }
         }
     }
 }
@@ -242,14 +288,14 @@ pub fn polygonize(program: &CompiledSdf, resolution: u32) -> Result<ExtractResul
         });
 
     // ── 3 · 每条符号变化的网格边生成一个四边形（按层并行，保持原有遍历顺序） ──
-    let mut tris: Vec<[u32; 3]> = Vec::new();
+    let mut quads: Vec<[u32; 4]> = Vec::new();
     let mut edges: Vec<[u32; 2]> = Vec::new();
 
     // 沿 X 的网格边：共享它的 4 个体素在 YZ 平面围成一圈
-    let x_parts: Vec<(Vec<[u32; 3]>, Vec<[u32; 2]>)> = (1..cells_z)
+    let x_parts: Vec<(Vec<[u32; 4]>, Vec<[u32; 2]>)> = (1..cells_z)
         .into_par_iter()
         .map(|iz| {
-            let mut lt: Vec<[u32; 3]> = Vec::new();
+            let mut lq: Vec<[u32; 4]> = Vec::new();
             let mut le: Vec<[u32; 2]> = Vec::new();
             let zf_cur = iz * vertex_plane;
             let zc_cur = iz * cell_plane;
@@ -274,21 +320,21 @@ pub fn polygonize(program: &CompiledSdf, resolution: u32) -> Result<ExtractResul
                         continue;
                     }
                     if f0 < 0.0 {
-                        push_quad(&mut lt, &mut le, ids);
+                        push_quad(&mut lq, &mut le, ids);
                     } else {
-                        push_quad(&mut lt, &mut le, [ids[0], ids[3], ids[2], ids[1]]);
+                        push_quad(&mut lq, &mut le, [ids[0], ids[3], ids[2], ids[1]]);
                     }
                 }
             }
-            (lt, le)
+            (lq, le)
         })
         .collect();
 
     // 沿 Y 的网格边
-    let y_parts: Vec<(Vec<[u32; 3]>, Vec<[u32; 2]>)> = (1..cells_z)
+    let y_parts: Vec<(Vec<[u32; 4]>, Vec<[u32; 2]>)> = (1..cells_z)
         .into_par_iter()
         .map(|iz| {
-            let mut lt: Vec<[u32; 3]> = Vec::new();
+            let mut lq: Vec<[u32; 4]> = Vec::new();
             let mut le: Vec<[u32; 2]> = Vec::new();
             let zf_cur = iz * vertex_plane;
             let zc_cur = iz * cell_plane;
@@ -310,21 +356,21 @@ pub fn polygonize(program: &CompiledSdf, resolution: u32) -> Result<ExtractResul
                         continue;
                     }
                     if f0 < 0.0 {
-                        push_quad(&mut lt, &mut le, ids);
+                        push_quad(&mut lq, &mut le, ids);
                     } else {
-                        push_quad(&mut lt, &mut le, [ids[0], ids[3], ids[2], ids[1]]);
+                        push_quad(&mut lq, &mut le, [ids[0], ids[3], ids[2], ids[1]]);
                     }
                 }
             }
-            (lt, le)
+            (lq, le)
         })
         .collect();
 
     // 沿 Z 的网格边
-    let z_parts: Vec<(Vec<[u32; 3]>, Vec<[u32; 2]>)> = (1..cells_y)
+    let z_parts: Vec<(Vec<[u32; 4]>, Vec<[u32; 2]>)> = (1..cells_y)
         .into_par_iter()
         .map(|iy| {
-            let mut lt: Vec<[u32; 3]> = Vec::new();
+            let mut lq: Vec<[u32; 4]> = Vec::new();
             let mut le: Vec<[u32; 2]> = Vec::new();
             for ix in 1..cells_x {
                 for iz in 0..cells_z {
@@ -344,27 +390,30 @@ pub fn polygonize(program: &CompiledSdf, resolution: u32) -> Result<ExtractResul
                         continue;
                     }
                     if f0 < 0.0 {
-                        push_quad(&mut lt, &mut le, ids);
+                        push_quad(&mut lq, &mut le, ids);
                     } else {
-                        push_quad(&mut lt, &mut le, [ids[0], ids[3], ids[2], ids[1]]);
+                        push_quad(&mut lq, &mut le, [ids[0], ids[3], ids[2], ids[1]]);
                     }
                 }
             }
-            (lt, le)
+            (lq, le)
         })
         .collect();
 
-    for (lt, le) in x_parts.into_iter().chain(y_parts).chain(z_parts) {
-        tris.extend_from_slice(&lt);
+    for (lq, le) in x_parts.into_iter().chain(y_parts).chain(z_parts) {
+        quads.extend_from_slice(&lq);
         edges.extend_from_slice(&le);
     }
 
-    if tris.is_empty() {
+    if quads.is_empty() {
         return Err(
             "模型为空：在当前分辨率下没有生成任何表面（可能交集为空、被完全挖空，或模型相对分辨率过小）"
                 .into(),
         );
     }
+
+    // 每个四角面沿对角线 (0 → 2) 拆成两个三角面
+    let mut tris = split_quads(&quads);
 
     // ── 4 · 法线（SDF 梯度）与朝向校正 ───────────────────────────────────
     let eps = h * 0.5;
@@ -375,9 +424,11 @@ pub fn polygonize(program: &CompiledSdf, resolution: u32) -> Result<ExtractResul
 
     let volume = signed_volume(&positions, &tris);
     if volume < 0.0 {
-        for t in &mut tris {
-            t.swap(1, 2);
+        // 翻转绕序：四角面反向环绕（首点不动，交换 1、3 号点），再由四角面重新拆分三角面
+        for q in &mut quads {
+            *q = [q[0], q[3], q[2], q[1]];
         }
+        tris = split_quads(&quads);
         for n in &mut normals {
             *n = -*n;
         }
@@ -389,6 +440,7 @@ pub fn polygonize(program: &CompiledSdf, resolution: u32) -> Result<ExtractResul
             positions,
             normals,
             tris,
+            quads,
             edges,
         },
         sample_ms,
@@ -396,16 +448,30 @@ pub fn polygonize(program: &CompiledSdf, resolution: u32) -> Result<ExtractResul
     })
 }
 
-fn push_quad(tris: &mut Vec<[u32; 3]>, edges: &mut Vec<[u32; 2]>, ids: [u32; 4]) {
+/// 把每个四角面 `[a, b, c, d]` 沿对角线 a → c 拆成三角面 `[a, b, c]` 与 `[a, c, d]`。
+fn split_quads(quads: &[[u32; 4]]) -> Vec<[u32; 3]> {
+    let mut tris = Vec::with_capacity(quads.len() * 2);
+    for q in quads {
+        tris.push([q[0], q[1], q[2]]);
+        tris.push([q[0], q[2], q[3]]);
+    }
+    tris
+}
+
+fn push_quad(quads: &mut Vec<[u32; 4]>, edges: &mut Vec<[u32; 2]>, ids: [u32; 4]) {
     edges.push([ids[0], ids[1]]);
     edges.push([ids[1], ids[2]]);
     edges.push([ids[2], ids[3]]);
     edges.push([ids[3], ids[0]]);
-    if ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2] {
-        tris.push([ids[0], ids[1], ids[2]]);
-    }
-    if ids[0] != ids[2] && ids[2] != ids[3] && ids[0] != ids[3] {
-        tris.push([ids[0], ids[2], ids[3]]);
+    // 四点互异才算有效四角面（退化的只保留边框）
+    let distinct = ids[0] != ids[1]
+        && ids[1] != ids[2]
+        && ids[2] != ids[3]
+        && ids[3] != ids[0]
+        && ids[0] != ids[2]
+        && ids[1] != ids[3];
+    if distinct {
+        quads.push(ids);
     }
 }
 
@@ -496,8 +562,61 @@ mod tests {
         assert_eq!(a.tris.len(), b.tris.len());
         assert!(a.positions.iter().zip(b.positions.iter()).all(|(p, q)| p == q));
         assert_eq!(a.tris, b.tris);
+        assert_eq!(a.quads, b.quads);
         assert_eq!(a.edges, b.edges);
         assert!(a.normals.iter().zip(b.normals.iter()).all(|(p, q)| p == q));
+    }
+
+    #[test]
+    fn quads_and_triangles_stay_consistent() {
+        let program = compile(&Arc::new(Sdf::Torus { big: 1.2, small: 0.35 })).unwrap();
+        let m = polygonize(&program, 40).unwrap().mesh;
+        assert!(!m.quads.is_empty());
+        assert_eq!(m.quads.len() * 2, m.tris.len());
+        assert_eq!(m.edges.len(), m.quads.len() * 4);
+        // 每个四角面的两个三角面正是它的扇形拆分，且四点互异
+        for (i, q) in m.quads.iter().enumerate() {
+            let mut sorted = *q;
+            sorted.sort_unstable();
+            assert!(sorted.windows(2).all(|w| w[0] != w[1]), "四角面顶点应互异");
+            assert_eq!(m.tris[2 * i], [q[0], q[1], q[2]]);
+            assert_eq!(m.tris[2 * i + 1], [q[0], q[2], q[3]]);
+        }
+        // 四角面的边框边通常恰好被两个四角面共享；个别「棋盘型」歧义体素面会让 4 个四角面共用一条边
+        // （Surface Nets 在鞍点附近的固有现象），因此要求每条边被偶数个四角面共享，且 99% 以上为 2。
+        let mut edge_count: HashMap<(u32, u32), usize> = HashMap::new();
+        for q in &m.quads {
+            for k in 0..4 {
+                let (a, b) = (q[k], q[(k + 1) % 4]);
+                let key = if a < b { (a, b) } else { (b, a) };
+                *edge_count.entry(key).or_default() += 1;
+            }
+        }
+        let mut hist: HashMap<usize, usize> = HashMap::new();
+        for &c in edge_count.values() {
+            *hist.entry(c).or_default() += 1;
+        }
+        assert!(
+            hist.keys().all(|&c| c % 2 == 0),
+            "四角面网格存在奇数共享边（非封闭）：{hist:?}"
+        );
+        let shared_by_two = hist.get(&2).copied().unwrap_or(0);
+        assert!(
+            shared_by_two * 100 >= edge_count.len() * 99,
+            "四角面封闭性不足：边共享次数分布 {hist:?}"
+        );
+        // 统计里同时给出三角面数与四角面数
+        let st = m.stats();
+        assert_eq!(st.quads, m.quads.len());
+        assert_eq!(st.triangles, m.tris.len());
+        // 线框边：四角面只有边框；三角面额外多出每条四边形的拆分对角线
+        assert_eq!(m.wire_edges(FaceMode::Quads), m.edges);
+        let tri_edges = m.wire_edges(FaceMode::Triangles);
+        assert_eq!(tri_edges.len(), m.edges.len() + m.quads.len());
+        let diag: Vec<[u32; 2]> = m.quads.iter().map(|q| [q[0], q[2]]).collect();
+        assert_eq!(&tri_edges[m.edges.len()..], diag.as_slice());
+        assert_eq!(m.face_count(FaceMode::Quads), m.quads.len());
+        assert_eq!(m.face_count(FaceMode::Triangles), m.tris.len());
     }
 
     #[test]
